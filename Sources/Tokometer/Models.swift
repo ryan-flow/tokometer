@@ -1,12 +1,14 @@
 import Foundation
 
 enum Source: String, Codable, CaseIterable {
-    case claude, codex, copilot, antigravity, opencode, grok, pi, omp
+    case claude, codex, hermes, local, copilot, antigravity, opencode, grok, pi, omp
 
     var label: String {
         switch self {
         case .claude: return "Claude Code"
         case .codex: return "Codex"
+        case .hermes: return "Hermes"
+        case .local: return "本机"
         case .copilot: return "GitHub Copilot"
         case .antigravity: return "Antigravity"
         case .opencode: return "OpenCode"
@@ -30,6 +32,7 @@ struct Sample: Codable {
     var tier: String? = nil
     /// The model that was asked for, when a different one answered (Antigravity reroutes).
     var requested: String? = nil
+    var codexThread: String? = nil
 
     var tps: Double { Double(tokens) / duration }
     var key: String { ModelKey.make(source, model, tier) }

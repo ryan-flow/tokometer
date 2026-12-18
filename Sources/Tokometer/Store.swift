@@ -58,12 +58,28 @@ private final class WatchState: @unchecked Sendable {
     var cacheDirty = false
     var lastSave: Double = 0
     var scanInFlight = false
+    let codexFiles = CodexFileWatch()
+    let index = CodexThreadIndex()
+    var tasks: [String: CodexTask] = [:]
+    var onLogChange: (() -> Void)?
+    var expeditedPending = false
+    var hermesSource: DispatchSourceFileSystemObject?
+    var hermesInode: UInt64?
 }
 
 @MainActor @Observable
 final class Store {
     private(set) var samples: [Sample] = [] {
-        didSet { dataRevision &+= 1 }
+        didSet {
+            dataRevision &+= 1
+            let total = CodexTotal.latest(samples, source: .codex)
+            let agy = CodexTotal.latest(samples, source: .antigravity)
+            if total != codexTotal || agy != agyTotal {
+                codexTotal = total
+                agyTotal = agy
+                refreshMenu()
+            }
+        }
     }
     private(set) var history = History() {
         didSet {
@@ -81,8 +97,43 @@ final class Store {
     }
     /// nil = follow the most recently active model.
     var pinned: String? = UserDefaults.standard.string(forKey: "pinned") {
-        didSet { UserDefaults.standard.set(pinned, forKey: "pinned") }
+        didSet { UserDefaults.standard.set(pinned, forKey: "pinned"); refreshMenu() }
     }
+    var compactPair: Bool = UserDefaults.standard.object(forKey: "compactPair") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(compactPair, forKey: "compactPair"); refreshMenu() }
+    }
+
+    var lastHermes: Sample? {
+        let _ = clockMinute
+        let cutoff = Date().timeIntervalSince1970 - 86400
+        return samples.lazy.filter { $0.source == .hermes && $0.end >= cutoff }.max { $0.end < $1.end }
+    }
+
+    private(set) var codexTotal: CodexTotal?
+    private(set) var agyTotal: CodexTotal?
+    private(set) var codexTasks: [String: CodexTask] = [:]
+    var codexRows: [CodexThreadRow] {
+        _ = clockMinute
+        return CodexThreadRow.list(tasks: codexTasks, samples: samples, total: codexTotal)
+    }
+    private(set) var live = LiveSnapshot()
+    private(set) var menuRows = LiveSnapshot().menuRows(codex:nil,agy:nil,pin:nil,two:true)
+    private func refreshMenu() {
+        let next=live.menuRows(codex:codexTotal,agy:agyTotal,pin:pinned,two:compactPair)
+        if next != menuRows {menuRows=next}
+    }
+    @ObservationIgnored private var liveSampler: LiveSampler?
+    private func startLive() {
+        guard liveSampler == nil else { return }
+        liveSampler = LiveSampler { [weak self] snap in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, live != snap else {return}
+                live=snap
+                refreshMenu()
+            }
+        }
+    }
+
     var showModelInBar: Bool = UserDefaults.standard.object(forKey: "showModelInBar") as? Bool ?? true {
         didSet { UserDefaults.standard.set(showModelInBar, forKey: "showModelInBar") }
     }
@@ -109,6 +160,8 @@ final class Store {
         }
         let w = watch
         queue.async {
+            w.codexFiles.cancelAll()
+            w.hermesSource?.cancel()
             if let stream = w.stream {
                 FSEventStreamStop(stream)
                 FSEventStreamInvalidate(stream)
@@ -131,6 +184,7 @@ final class Store {
     nonisolated private static let saveDebounceInterval: TimeInterval = 30
 
     func start() {
+        startLive()
         scanning = true
         queue.async { [weak self] in
             guard let self else { return }
@@ -152,6 +206,8 @@ final class Store {
         ) { [weak self] _ in
             guard let self else { return }
             self.queue.sync {
+                self.watch.codexFiles.cancelAll()
+                self.watch.hermesSource?.cancel()
                 self.stopFSEvents()
                 if self.watch.cacheDirty {
                     self.scanner.save()
@@ -164,6 +220,7 @@ final class Store {
     func loadCachedForSnapshot(collapsed: Set<Source>) {
         scanner.load()
         samples = scanner.cache.samples
+        codexTasks = watch.index.snapshot(home: scanner.home, files: scanner.cache.files)
         history = scanner.history
         persistCollapsed = false
         self.collapsed = collapsed
@@ -184,6 +241,7 @@ final class Store {
             if samples.contains(where: { $0.end < cutoff }) {
                 samples.removeAll { $0.end < cutoff }
             }
+            refreshMenu()
         }
         queue.async { [weak self] in
             self?.runScan(forceFull: false, initial: false)
@@ -192,6 +250,45 @@ final class Store {
 
     // MARK: FSEvents (scan queue only)
 
+    // Hermes 的日志可能长时间不关闭。直接监听追加、截断和轮换，避免等文件关闭。
+    nonisolated private func watchHermesLog() {
+        let path = scanner.hermesLogs.appendingPathComponent("agent.log").path
+        var info = stat()
+        guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            watch.hermesSource?.cancel()
+            watch.hermesSource = nil
+            watch.hermesInode = nil
+            return
+        }
+        let inode = UInt64(info.st_ino)
+        // 用现有定时器轻量校对大小，即使通知合并或丢失也能补读。
+        if let st = scanner.cache.files[path] {
+            if st.hermesInode != inode || st.size != UInt64(info.st_size) {
+                watch.dirtyPaths.insert(path)
+            }
+        } else if watch.hermesSource == nil {
+            watch.dirtyPaths.insert(path)
+        }
+        guard watch.hermesInode != inode || watch.hermesSource == nil else { return }
+        watch.hermesSource?.cancel()
+        watch.hermesSource = nil
+        watch.hermesInode = nil
+        let fd = Darwin.open(path, O_EVTONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd, eventMask: [.write, .extend, .rename, .delete, .revoke], queue: queue
+        )
+        watch.hermesInode = inode
+        watch.hermesSource = source
+        source.setCancelHandler { Darwin.close(fd) }
+        source.setEventHandler { [weak self] in
+            guard let self, self.watch.hermesInode == inode else { return }
+            self.watch.dirtyPaths.insert(path)
+            self.watch.onLogChange?()
+        }
+        source.resume()
+    }
+
     nonisolated private func startFSEventsIfNeeded() {
         let roots = scanner.watchedRootPaths()
         guard roots != watch.watchedRoots else { return }
@@ -199,6 +296,16 @@ final class Store {
         watch.watchedRoots = roots
         guard !roots.isEmpty else { return }
 
+        // Codex 与 Hermes 共用 250 毫秒合并窗口，仍由原扫描器处理。
+        watch.onLogChange = { [weak self] in
+            guard let self, !self.watch.expeditedPending else { return }
+            self.watch.expeditedPending = true
+            self.queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                guard let self else { return }
+                self.watch.expeditedPending = false
+                self.runScan(forceFull: false, initial: false)
+            }
+        }
         var ctx = FSEventStreamContext(
             version: 0,
             info: Unmanaged.passUnretained(watch).toOpaque(),
@@ -237,6 +344,14 @@ final class Store {
                         state.needsFullScan = true
                     } else {
                         state.dirtyPaths.insert(paths[i])
+                        if paths[i].contains("/.codex/sessions/") && paths[i].hasSuffix(".jsonl") {
+                            state.codexFiles.discoverIfUnknown(paths[i])
+                            state.onLogChange?()
+                        }
+                        if paths[i].hasSuffix("/logs/agent.log") { state.onLogChange?() }
+                        if paths[i].contains("/conversations/") && (paths[i].hasSuffix(".db") || paths[i].hasSuffix(".db-wal")) {
+                            state.onLogChange?()
+                        }
                     }
                 }
             },
@@ -275,11 +390,18 @@ final class Store {
         defer { watch.scanInFlight = false }
 
         let now = Date().timeIntervalSince1970
+        watchHermesLog()
         let doFull = forceFull
             || watch.stream == nil
             || watch.needsFullScan
             || (now - watch.lastFullScan >= Store.fullScanInterval)
 
+        let added = watch.codexFiles.refresh(home: scanner.home, full: doFull, queue: queue) { [weak self] path in
+            guard let self else { return }
+            if let path { self.watch.dirtyPaths.insert(path) }
+            self.watch.onLogChange?()
+        }
+        watch.dirtyPaths.formUnion(added)
         let dirty: Set<String>?
         if doFull {
             watch.dirtyPaths.removeAll(keepingCapacity: true)
@@ -301,7 +423,10 @@ final class Store {
         }
 
         let new = scanner.scan(dirtyPaths: dirty)
-        if !new.isEmpty {
+        let tasks = watch.index.snapshot(home: scanner.home, files: scanner.cache.files)
+        let statusChanged = tasks != watch.tasks
+        if statusChanged { watch.tasks = tasks }
+        if !new.isEmpty || statusChanged {
             watch.cacheDirty = true
         }
         if watch.cacheDirty && (initial || now - watch.lastSave >= Store.saveDebounceInterval) {
@@ -310,9 +435,10 @@ final class Store {
             watch.lastSave = now
         }
 
-        guard !new.isEmpty || initial else { return }
+        guard !new.isEmpty || statusChanged || initial else { return }
         let history = new.isEmpty ? nil : scanner.history
         DispatchQueue.main.async {
+            if statusChanged || initial { self.codexTasks = tasks }
             if !new.isEmpty {
                 let cutoff = Date().timeIntervalSince1970 - self.scanner.lookback
                 if self.samples.contains(where: { $0.end < cutoff }) {
@@ -356,7 +482,7 @@ final class Store {
                 let perDay = dayKeys.compactMap { history.days[$0]?[key] }
                 let tps = perDay.flatMap(\.values).map(Double.init).sorted()
                 guard !tps.isEmpty, let parts = ModelKey.split(key) else { return nil }
-                let recent = byKey[key].map { Store.median($0.suffix(5).map(\.tps)) }
+                let recent = byKey[key].map { parts.source == .hermes ? $0.last!.tps : Store.median($0.suffix(5).map(\.tps)) }
                     ?? Store.median(perDay.last?.values.map(Double.init) ?? [])
                 return ModelStats(
                     key: key, source: parts.source, model: parts.model, tier: parts.tier,
@@ -379,7 +505,7 @@ final class Store {
             return ModelStats(
                 key: key, source: first.source, model: first.model, tier: first.tier,
                 requested: Store.mostCommon(sorted.compactMap(\.requested).reduce(into: [:]) { $0[$1, default: 0] += 1 }),
-                recent: Store.median(sorted.suffix(5).map(\.tps)),
+                recent: first.source == .hermes ? sorted.last!.tps : Store.median(sorted.suffix(5).map(\.tps)),
                 median: Store.medianOfSorted(tps), p90: Store.p90(tps),
                 count: sorted.count,
                 tokens: sorted.reduce(0) { $0 + $1.tokens },
@@ -436,7 +562,7 @@ final class Store {
         }
         if top5.count < 5 { top5.sort { $0.end < $1.end } }
         guard let last = top5.last, Date().timeIntervalSince1970 - last.end < 30 * 60 else { return nil }
-        let tps = Store.median(top5.map(\.tps))
+        let tps = last.source == .hermes ? last.tps : Store.median(top5.map(\.tps))
         return (displayName(last.model, tier: last.tier), tps, usualSpeeds()[key].map { tps / $0 - 1 })
     }
 

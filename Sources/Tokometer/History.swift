@@ -52,6 +52,8 @@ struct History: Codable {
     /// The same for GitHub Copilot, added later still.
     var copilotFrom: Double?
     var copilotBackfilled: Bool?
+    var hermesFrom: Double?
+    var hermesBackfilled: Bool?
 
     /// "yyyy-MM-dd" -> model key -> stats
     var days: [String: [String: DayStat]] = [:]

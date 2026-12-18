@@ -1,11 +1,11 @@
 cask "tokometer" do
-  version "1.0.0"
-  sha256 "b325e33edd35753a7534739e6ffdea58134336b733233eb7661d76af24c1e17d"
+  version "1.5.4"
+  sha256 "d8d8d58a2a928caa68bd552c78908f9d93ceb1e5721275d0781bd8085dfb78d4"
 
-  url "https://github.com/dzeveckij/tokometer/releases/download/v#{version}/Tokometer-#{version}.zip"
+  url "https://github.com/ryan-flow/tokometer/releases/download/v#{version}/Tokometer-#{version}.zip"
   name "Tokometer"
   desc "Menu bar app showing tokens per second for Claude Code, Codex, GitHub Copilot, Antigravity, OpenCode, Grok Build, pi and OMP"
-  homepage "https://github.com/dzeveckij/tokometer"
+  homepage "https://github.com/ryan-flow/tokometer"
 
   depends_on macos: :sonoma
 

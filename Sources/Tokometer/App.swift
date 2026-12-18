@@ -87,14 +87,10 @@ struct BarLabel: View {
     @Environment(Store.self) private var store
 
     var body: some View {
-        if let b = store.barStats {
-            // Arrow when clearly off the model's usual pace (menu bar text can't be colored).
-            let arrow = b.change.map { $0 <= -0.15 ? " ↓" : $0 >= 0.15 ? " ↑" : "" } ?? ""
-            Text((store.showModelInBar ? "\(b.name) " : "") + "\(Int(b.tps.rounded())) t/s" + arrow)
-                .monospacedDigit()
-        } else {
-            Image(systemName: "gauge.with.dots.needle.33percent")
-        }
+        let active = ActiveLabel(rows:store.menuRows,showName:store.showModelInBar)
+        Image(nsImage: active.render()).renderingMode(.template)
+            .accessibilityLabel(active.title)
+            .help(active.title)
     }
 }
 
@@ -103,14 +99,14 @@ struct PanelView: View {
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var listHeight: CGFloat = 0
     @State private var panelHeight: CGFloat = 0
-    var maxListHeight: CGFloat = 560
+    var maxListHeight: CGFloat = 248
 
     var body: some View {
         @Bindable var store = store
         let stats = store.stats
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Tokens / second").font(.headline)
+                Text("输出速度 · t/s").font(.headline)
                 Spacer()
                 Picker("", selection: $store.window) {
                     ForEach(StatsWindow.allCases) { Text($0.rawValue).tag($0) }
@@ -118,23 +114,83 @@ struct PanelView: View {
                 .pickerStyle(.segmented).labelsHidden().frame(width: 220)
             }
 
-            if stats.isEmpty {
-                Text(store.scanning ? "Scanning logs…" : "No responses in this window.")
-                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 60)
+            let threads = store.codexRows
+            let codexActive = (store.codexTotal.map { Date().timeIntervalSince1970 - $0.end <= 30 * 60 } ?? false)
+                || threads.contains(where: \.running)
+                || (store.codexTotal?.end ?? 0) >= (store.agyTotal?.end ?? 0)
+            let showCodexCard = store.codexTotal != nil || !threads.isEmpty
+            if showCodexCard && codexActive {
+                ThreadPanel(total:store.codexTotal, rows:threads)
             }
-
-            // Grow with content, scroll once it would get taller than maxListHeight.
+            let liveRows = store.live.rows.filter { $0.source != .codex }
             ScrollView {
-                modelList(stats)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
+                VStack(alignment:.leading,spacing:10) {
+                    if !liveRows.isEmpty {
+                        VStack(alignment:.leading,spacing:6) {
+                            Text("当前输出活动").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            ScrollView {
+                                VStack(alignment:.leading,spacing:6) {
+                                    ForEach(liveRows) { row in
+                                        HStack {
+                                            VStack(alignment:.leading,spacing:2) {
+                                                Text("\(row.source.label) · \(row.model)").lineLimit(1).truncationMode(.middle)
+                                                Text(row.method).font(.caption).foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
+                                            Text(row.detail).monospacedDigit().fontWeight(.semibold)
+                                        }
+                                    }
+                                }
+                            }
+                            .frame(height:CGFloat(min(3,liveRows.count))*39)
+                        }
+                        .padding(9).background(RoundedRectangle(cornerRadius:9).fill(Color.accentColor.opacity(0.1)))
+                    }
+
+                    if let sample = store.lastHermes {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("历史 · Hermes 最近一次调用").font(.caption.weight(.semibold))
+                                Spacer()
+                                Text(Date(timeIntervalSince1970: sample.end), style: .time)
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            HStack(alignment: .firstTextBaseline) {
+                                Text(sample.model).lineLimit(1).truncationMode(.middle).font(.body.weight(.medium))
+                                Spacer(minLength: 5)
+                                Text("\(MeterLine.rate(sample.tps)) t/s")
+                                    .font(.body.weight(.semibold)).monospacedDigit()
+                            }
+                            Text("输出 \(sample.tokens) token · 耗时 \(String(format: "%.1f", sample.duration)) 秒 · 含首字等待")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 9).fill(Color.accentColor.opacity(0.09)))
+                        .help("显示最近 24 小时内最后一笔调用，与下方统计时段分开。一次对话可能包含多笔调用。")
+                    }
+
+                    if stats.isEmpty {
+                        Text(store.scanning ? "正在读取统计…" : "所选时段暂无调用，试试 1H 或 24H。")
+                            .foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 60)
+                    }
+
+                    modelList(stats)
+
+                    if showCodexCard && !codexActive {
+                        ThreadPanel(total:store.codexTotal, rows:threads)
+                    }
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
             }
             .frame(height: min(listHeight, maxListHeight))
 
             Divider()
             HStack {
-                Toggle("Model name in bar", isOn: $store.showModelInBar)
+                Toggle("最多两行", isOn: $store.compactPair)
                 Spacer()
-                Toggle("Launch at login", isOn: $launchAtLogin)
+                Toggle("显示模型名", isOn: $store.showModelInBar)
+                Spacer()
+                Toggle("登录时启动", isOn: $launchAtLogin)
                     .onChange(of: launchAtLogin) { _, on in
                         do { on ? try SMAppService.mainApp.register() : try SMAppService.mainApp.unregister() }
                         catch { launchAtLogin = SMAppService.mainApp.status == .enabled }
@@ -144,7 +200,7 @@ struct PanelView: View {
             HStack {
                 Text(footer).font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Button("Quit") { NSApp.terminate(nil) }.controlSize(.small)
+                Button("退出") { NSApp.terminate(nil) }.controlSize(.small)
             }
         }
         .padding(14)
@@ -157,10 +213,16 @@ struct PanelView: View {
     }
 
     private func modelList(_ stats: [ModelStats]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(Source.allCases, id: \.self) { source in
-                let rows = stats.filter { $0.source == source }
-                if !rows.isEmpty {
+        let grouped = Dictionary(grouping: stats, by: \.source)
+        let orderedSources = grouped.keys.sorted { a, b in
+            let ta = grouped[a]?.map(\.lastSeen).max() ?? 0
+            let tb = grouped[b]?.map(\.lastSeen).max() ?? 0
+            if ta != tb { return ta > tb }
+            return (Source.allCases.firstIndex(of: a) ?? 0) < (Source.allCases.firstIndex(of: b) ?? 0)
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            ForEach(orderedSources, id: \.self) { source in
+                if let rows = grouped[source], !rows.isEmpty {
                     let folded = store.collapsed.contains(source)
                     SectionHeader(source: source, rows: rows, folded: folded) {
                         // No animation: the menu window resizes in one step and can't track it.
@@ -173,9 +235,11 @@ struct PanelView: View {
     }
 
     private var footer: String {
-        var s = store.pinned == nil ? "Bar follows latest model" : "Bar pinned · click row to unpin"
-        if store.importingHistory { s += " · importing 30 days of history…" }
-        else if store.scanning { s += " · scanning…" }
+        var s = store.pinned == nil
+            ? (store.compactPair ? "Codex / Antigravity 最多回看 10 秒。横线表示尚未计入。" : "常驻一行，优先显示正在生成的本地模型。")
+            : "已设优先模型。Codex / Antigravity 最多回看 10 秒。横线表示尚未计入。"
+        if store.importingHistory { s = "正在导入最近 30 天的统计…" }
+        else if store.scanning { s = "正在读取统计…" }
         return s
     }
 }
@@ -217,7 +281,7 @@ struct SectionHeader: View {
                 Text(source.label.uppercased())
                 Spacer()
                 if folded, let top = rows.max(by: { $0.recent < $1.recent }) {
-                    Text("\(rows.count) model\(rows.count == 1 ? "" : "s") · \(top.name) \(Int(top.recent.rounded())) t/s")
+                    Text("\(rows.count) 个模型 · \(top.name) \(Int(top.recent.rounded())) t/s")
                         .monospacedDigit().lineLimit(1)
                 }
             }
@@ -226,7 +290,7 @@ struct SectionHeader: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(folded ? "Show \(source.label) models" : "Hide \(source.label) models")
+        .help(folded ? "展开 \(source.label)" : "收起 \(source.label)")
     }
 }
 
@@ -242,9 +306,9 @@ struct ModelRow: View {
                     Text(stats.name).font(.system(.body, weight: .medium)).lineLimit(1)
                     if pinned { Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.tint) }
                 }
-                Text("med \(fmt(stats.median)) · p90 \(fmt(stats.p90)) · n=\(stats.count)")
+                Text("中位 \(fmt(stats.median)) · P90 \(fmt(stats.p90)) · \(stats.count) 次")
                     .font(.caption2).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
-                Text((stats.requested.map { "requested \($0) · " } ?? "") + "\(compact(stats.tokens)) tokens · \(ago(stats.lastSeen))")
+                Text((stats.requested.map { "请求 \($0) · " } ?? "") + "输出 \(stats.tokens) token · \(ago(stats.lastSeen))")
                     .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
             }
             Spacer(minLength: 4)
@@ -260,19 +324,18 @@ struct ModelRow: View {
         .background(RoundedRectangle(cornerRadius: 8).fill(pinned ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04)))
         .contentShape(Rectangle())
         .onTapGesture { store.pinned = pinned ? nil : stats.key }
-        .help("Big number: median of last 5 responses; % is versus this model's usual (7-day median). Click to pin to the menu bar.")
+        .help(stats.source == .hermes
+              ? "右边显示最近一次调用的输出速度，含请求等待。短回复波动较大。点击可设为优先或取消。"
+              : "右边显示最近五次有效回复的中位速度。百分比与近七天的中位数比较。点击可设为优先或取消。")
     }
 
     private func fmt(_ v: Double) -> String { v >= 100 ? String(Int(v.rounded())) : String(format: "%.1f", v) }
-    private func compact(_ n: Int) -> String {
-        n >= 1_000_000 ? String(format: "%.1fM", Double(n) / 1e6) : n >= 1000 ? String(format: "%.1fk", Double(n) / 1e3) : "\(n)"
-    }
     private func ago(_ t: Double) -> String {
         let d = Date().timeIntervalSince1970 - t
-        if d < 60 { return "just now" }
-        if d < 3600 { return "\(Int(d / 60))m ago" }
-        if d < 86400 { return "\(Int(d / 3600))h ago" }
-        return "\(Int(d / 86400))d ago"
+        if d < 60 { return "刚刚" }
+        if d < 3600 { return "\(Int(d / 60)) 分钟前" }
+        if d < 86400 { return "\(Int(d / 3600)) 小时前" }
+        return "\(Int(d / 86400)) 天前"
     }
 }
 

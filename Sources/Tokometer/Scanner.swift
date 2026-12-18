@@ -8,6 +8,9 @@ struct FileState: Codable {
     // Codex
     var model: String?
     var lastInput: Double?
+    var codexStarted: Double?
+    var codexActivity: Double?
+    var codexTool: Bool?
     var threadId: String?
     var parentThread: String?
     /// Latest service tier this session logged ("priority" = fast mode).
@@ -26,6 +29,7 @@ struct FileState: Codable {
 
     // OpenCode (SQLite): newest message time_updated already read, in ms.
     var openCodeUpdated: Int64?
+    var hermesInode: UInt64?
 }
 
 struct ClaudePending: Codable {
@@ -39,7 +43,7 @@ struct ClaudePending: Codable {
 
 struct ScanCache: Codable {
     /// Bump when parsing or filtering changes so stale samples get rebuilt.
-    static let currentVersion = 6
+    static let currentVersion = 7
     var version = currentVersion
     var files: [String: FileState] = [:]
     var samples: [Sample] = []
@@ -66,6 +70,7 @@ final class Scanner: @unchecked Sendable {
     let ephemeral: Bool
     /// OpenCode data directory; defaults to $XDG_DATA_HOME/opencode or ~/.local/share/opencode.
     var openCodeDir: URL?
+    var hermesHome: URL?
     /// Grok Build home; defaults to $GROK_HOME or ~/.grok.
     var grokHome: URL?
     /// pi / OMP agent dirs; default $PI_CODING_AGENT_DIR or ~/.pi/agent, and ~/.omp/agent.
@@ -102,6 +107,7 @@ final class Scanner: @unchecked Sendable {
         var candidates: [String] = [
             home.appendingPathComponent(".claude/projects").path,
             home.appendingPathComponent(".codex").path,
+            hermesLogs.path,
             resolvedGrokSessionsDir().path,
             resolvedCopilotSessionsDir().path,
             resolvedOpenCodeDir().path,
@@ -128,6 +134,9 @@ final class Scanner: @unchecked Sendable {
         if history.backfilled, history.newAntigravityBackfilled != true, history.newAntigravityFrom == nil {
             history.newAntigravityFrom = Date().timeIntervalSince1970 - lookback
         }
+        if history.backfilled, history.hermesBackfilled != true, history.hermesFrom == nil {
+            history.hermesFrom = Date().timeIntervalSince1970 - lookback
+        }
         if history.backfilled, history.copilotBackfilled != true, history.copilotFrom == nil {
             history.copilotFrom = Date().timeIntervalSince1970 - lookback
         }
@@ -141,7 +150,7 @@ final class Scanner: @unchecked Sendable {
 
     var needsBackfill: Bool {
         history.coveredFrom > 0
-            && (!history.backfilled || history.newAntigravityBackfilled != true || history.copilotBackfilled != true)
+            && (!history.backfilled || history.newAntigravityBackfilled != true || history.copilotBackfilled != true || history.hermesBackfilled != true)
     }
 
     /// One-time import of the `History.keepDays` before live scanning began, so 7D/30D aren't
@@ -149,6 +158,8 @@ final class Scanner: @unchecked Sendable {
     func backfill() {
         guard needsBackfill else { return }
         let older = Scanner(lookback: Double(History.keepDays) * 86400, ephemeral: true)
+        older.home = home
+        older.hermesHome = hermesHome
         older.antigravityRoots = antigravityRoots
         older.copilotHome = copilotHome
         if !history.backfilled {
@@ -163,6 +174,13 @@ final class Scanner: @unchecked Sendable {
                 let from = history.newAntigravityFrom ?? history.coveredFrom
                 for s in out where s.end < from { history.add(s) }
             }
+            if history.hermesBackfilled != true {
+                var out: [Sample] = []
+                var seen: Set<String>?
+                older.scanHermes(now: Date().timeIntervalSince1970, seenKeys: &seen, &out)
+                let from = history.hermesFrom ?? history.coveredFrom
+                for s in out where s.end < from { history.add(s) }
+            }
             if history.copilotBackfilled != true {
                 var out: [Sample] = []
                 older.scanCopilot(cutoff: cutoff, &out)
@@ -173,6 +191,7 @@ final class Scanner: @unchecked Sendable {
         history.backfilled = true
         history.newAntigravityBackfilled = true
         history.copilotBackfilled = true
+        history.hermesBackfilled = true
         saveHistory()
     }
 
@@ -281,6 +300,7 @@ final class Scanner: @unchecked Sendable {
 
         scanAntigravity(cutoff: cutoff, seenKeys: &seenKeys, &out)
         scanOpenCode(cutoff: cutoff, seenKeys: &seenKeys, now: now, &out)
+        scanHermes(now: now, seenKeys: &seenKeys, &out)
         scanGrok(cutoff: cutoff, seenKeys: &seenKeys, now: now, &out)
         scanPiAgents(cutoff: cutoff, seenKeys: &seenKeys, now: now, &out)
         scanCopilot(cutoff: cutoff, seenKeys: &seenKeys, now: now, &out)
@@ -335,6 +355,8 @@ final class Scanner: @unchecked Sendable {
         let codexConfigURL = home.appendingPathComponent(".codex/config.toml")
         let codexConfigPath = codexConfigURL.standardizedFileURL.path
         let codexConfigResolved = codexConfigURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let hermesRoot = RootMatcher(hermesLogs)
+        var hermesDirty = false
         let grokRoot = RootMatcher(resolvedGrokSessionsDir())
         let copilotRoot = RootMatcher(resolvedCopilotSessionsDir())
         let openCodeURL = resolvedOpenCodeDir()
@@ -397,6 +419,9 @@ final class Scanner: @unchecked Sendable {
                           (dbPath as NSString).lastPathComponent.hasPrefix("opencode") {
                     openCodeDBs.insert(dbPath)
                 }
+            } else if let path = hermesRoot.match(rawPath), hermesRoot.depth(path) == 1,
+                      HermesUsage.isLog((path as NSString).lastPathComponent) {
+                hermesDirty = true
             } else if let path = grokRoot.matchVisible(rawPath), path.hasSuffix("/updates.jsonl") {
                 grokFiles.insert(path)
             } else if let path = copilotRoot.match(rawPath), path.hasSuffix("/events.jsonl"), copilotRoot.depth(path) == 2 {
@@ -432,6 +457,10 @@ final class Scanner: @unchecked Sendable {
         if !agyDBs.isEmpty { scanAntigravityPaths(agyDBs, cutoff: cutoff, now: now, &out) }
         if !openCodeDBs.isEmpty || !openCodeJSONs.isEmpty {
             scanOpenCodePaths(dbPaths: openCodeDBs, jsonPaths: openCodeJSONs, cutoff: cutoff, now: now, &out)
+        }
+        if hermesDirty {
+            var seen: Set<String>?
+            scanHermes(now: now, seenKeys: &seen, &out)
         }
         if !grokFiles.isEmpty { scanGrokPaths(grokFiles, cutoff: cutoff, now: now, &out) }
         if !piEntries.isEmpty { scanPiAgentPaths(piEntries, cutoff: cutoff, now: now, &out) }
@@ -505,7 +534,7 @@ final class Scanner: @unchecked Sendable {
                     st.offset = forEachLine(path: job.path, from: st.offset, buffer: buffer) { line in
                         Scanner.handleCodexLine(line, defaultTier: defaultTier, &st, &items, &threadTiers)
                     }
-                case .copilot, .antigravity, .opencode, .grok, .pi, .omp:
+                case .copilot, .antigravity, .opencode, .grok, .pi, .omp, .hermes, .local:
                     break
                 }
                 ptr[i] = StreamResult(state: st, items: items, threadTiers: threadTiers)
@@ -521,7 +550,11 @@ final class Scanner: @unchecked Sendable {
             for (tid, tier) in res.threadTiers {
                 cache.threadTiers[tid] = tier
             }
-            for (sample, id) in res.items {
+            for (item, id) in res.items {
+                var sample = item
+                if sample.source == .codex {
+                    sample.codexThread = sample.codexThread ?? res.state.threadId ?? jobs[i].key
+                }
                 add(sample, id: id, now: now, &out)
             }
         }
@@ -538,7 +571,8 @@ final class Scanner: @unchecked Sendable {
         guard !ephemeral else { return }
         if !out.isEmpty {
             cache.samples.append(contentsOf: out)
-            for s in out where !freshScan || s.end > history.updatedAt { history.add(s) }
+            for s in out where !freshScan || s.end > history.updatedAt ||
+                (s.source == .hermes && history.hermesBackfilled != true) { history.add(s) }
         }
         history.updatedAt = now
         if history.coveredFrom == 0 { history.coveredFrom = now - lookback }
@@ -557,6 +591,7 @@ final class Scanner: @unchecked Sendable {
         let head = UnsafeRawBufferPointer(rebasing: line.prefix(320))
         guard let top = bytesValue(after: "\"type\":\"", in: head) else { return }
 
+        if st.codexStarted != nil, let ts = rawTimestamp(head) { st.codexActivity = ts }
         if bytesEqual(top, "turn_context") {
             guard let obj = decodeJSON(line), let p = obj["payload"] as? [String: Any] else { return }
             if let m = p["model"] as? String { st.model = m }
@@ -570,7 +605,7 @@ final class Scanner: @unchecked Sendable {
             if let start = st.lastInput, let model = st.model {
                 items.append((
                     Sample(source: .codex, model: model, end: ts, duration: ts - start, tokens: tokens,
-                           tier: codexTierStatic(st, defaultTier: defaultTier)),
+                           tier: codexTierStatic(st, defaultTier: defaultTier), codexThread: st.threadId),
                     p["response_id"] as? String
                 ))
             }
@@ -578,7 +613,16 @@ final class Scanner: @unchecked Sendable {
         } else if bytesEqual(top, "event_msg") {
             guard let pt = bytesValue(after: "\"payload\":{\"type\":\"", in: head) else { return }
             if bytesEqual(pt, "task_started") {
-                if let ts = rawTimestamp(head) { st.lastInput = ts }
+                if let ts = rawTimestamp(head) {
+                    st.lastInput = ts
+                    st.codexStarted = ts
+                    st.codexActivity = ts
+                    st.codexTool = false
+                }
+            } else if bytesEqual(pt, "task_complete") || bytesEqual(pt, "turn_aborted") ||
+                        bytesEqual(pt, "task_aborted") || bytesEqual(pt, "turn_cancelled") {
+                st.codexStarted = nil
+                st.codexTool = false
             } else if bytesEqual(pt, "thread_settings_applied") {
                 guard let obj = decodeJSON(line), let p = obj["payload"] as? [String: Any],
                       let settings = p["thread_settings"] as? [String: Any] else { return }
@@ -588,7 +632,11 @@ final class Scanner: @unchecked Sendable {
             }
         } else if bytesEqual(top, "response_item") {
             guard let pt = bytesValue(after: "\"payload\":{\"type\":\"", in: head) else { return }
+            if bytesEqual(pt, "function_call") || bytesEqual(pt, "custom_tool_call") {
+                st.codexTool = true
+            }
             if bytesHasSuffix(pt, "_output") || (bytesEqual(pt, "message") && bytesContains(head, "\"role\":\"user\"")) {
+                st.codexTool = false
                 if let ts = rawTimestamp(head) { st.lastInput = ts }
             }
         }
@@ -857,7 +905,9 @@ final class Scanner: @unchecked Sendable {
         // Below ~200 output tokens the wait for the first token dominates and the
         // measured rate says more about latency than speed, so skip those.
         let current = now ?? Date().timeIntervalSince1970
-        guard s.tokens >= 200, s.duration > 0.2, s.tps < 5000,
+        // Hermes 给出了逐次调用的实际输出量和耗时。短答要可见，不能套用其他来源的 200 下限。
+        guard (s.source == .hermes ? s.tokens > 0 && s.duration > 0 : s.tokens >= 200 && s.duration > 0.2),
+              s.tps.isFinite, s.tps < 5000,
               s.end >= current - lookback else { return }
         if let id {
             guard cache.seen[id] == nil else { return }
